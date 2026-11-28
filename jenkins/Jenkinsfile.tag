@@ -37,6 +37,7 @@ pipeline {
     agent any
 
     options {
+        skipDefaultCheckout()
         timestamps()
         timeout(time: 20, unit: 'MINUTES')
         disableConcurrentBuilds()
