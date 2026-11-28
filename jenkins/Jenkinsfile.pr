@@ -1,0 +1,146 @@
+// =====================================================================
+// Pipeline 1 - Build & Smoke on Pull Request (feature/* -> dev)
+// Agent: Windows (bat). Needs: Git, Docker Desktop, PowerShell.
+// =====================================================================
+def IMAGE         = 'power_gym'
+def PREFIX        = 'pr'
+def PORT_BASE     = 3100
+def NODE_VERSIONS = ['20', '22']
+
+def writeReport(String status, List versions) {
+    def ref = env.BRANCH_NAME
+    if (env.CHANGE_ID) { ref = "PR-${env.CHANGE_ID} (${env.CHANGE_BRANCH} -> ${env.CHANGE_TARGET})" }
+    def lines = []
+    lines << 'PIPELINE REPORT - Build & Smoke (PR)'
+    lines << "Job     : ${env.JOB_NAME}"
+    lines << "Build   : #${env.BUILD_NUMBER}"
+    lines << "Ref     : ${ref}"
+    lines << "Commit  : ${env.SHORT_SHA}"
+    lines << "Status  : ${status}"
+    lines << "URL     : ${env.BUILD_URL}"
+    lines << ''
+    lines << 'Smoke results:'
+    for (v in versions) {
+        def f = "reports/smoke-node${v}.txt"
+        lines << (fileExists(f) ? readFile(f).trim() : "node${v}: no smoke result (stage not reached)")
+    }
+    writeFile file: 'reports/pipeline-report.txt', text: lines.join('\n') + '\n'
+}
+
+def cleanup(String prefix, List versions) {
+    for (v in versions) {
+        bat "docker rm -f power_gym-${prefix}-node${v} >nul 2>&1 & exit /b 0"
+    }
+}
+
+pipeline {
+    agent any
+
+    options {
+        timestamps()
+        timeout(time: 20, unit: 'MINUTES')
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(numToKeepStr: '15'))
+    }
+
+    stages {
+
+        stage('Checkout') {
+            steps {
+                checkout scm
+                script {
+                    env.SHORT_SHA = bat(returnStdout: true, script: '@git rev-parse --short HEAD').trim()
+                }
+                echo "Checked out commit ${env.SHORT_SHA}"
+            }
+        }
+
+        stage('Setup') {
+            steps {
+                bat '''
+                    @echo off
+                    docker --version
+                    git --version
+                    if exist reports rmdir /s /q reports
+                    mkdir reports
+                '''
+            }
+        }
+
+        stage('Build') {
+            steps {
+                script {
+                    def branches = [:]
+                    for (int i = 0; i < NODE_VERSIONS.size(); i++) {
+                        def v = NODE_VERSIONS[i]
+                        branches["Node ${v}"] = {
+                            bat """
+                                docker build --progress=plain --build-arg NODE_VERSION=${v} -t ${IMAGE}:${env.SHORT_SHA}-node${v} . > reports\\build-node${v}.log 2>&1
+                                set RC=%ERRORLEVEL%
+                                type reports\\build-node${v}.log
+                                exit /b %RC%
+                            """
+                        }
+                    }
+                    parallel branches
+                }
+            }
+        }
+
+        stage('Run (Docker)') {
+            steps {
+                script {
+                    for (int i = 0; i < NODE_VERSIONS.size(); i++) {
+                        def v    = NODE_VERSIONS[i]
+                        def port = PORT_BASE + i + 1
+                        bat """
+                            docker rm -f ${IMAGE}-${PREFIX}-node${v} >nul 2>&1
+                            docker run -d --name ${IMAGE}-${PREFIX}-node${v} -p ${port}:80 ${IMAGE}:${env.SHORT_SHA}-node${v}
+                        """
+                    }
+                }
+            }
+        }
+
+        stage('Smoke Test') {
+            steps {
+                script {
+                    def branches = [:]
+                    for (int i = 0; i < NODE_VERSIONS.size(); i++) {
+                        def v    = NODE_VERSIONS[i]
+                        def port = PORT_BASE + i + 1
+                        branches["Smoke Node ${v}"] = {
+                            bat "powershell -NoProfile -ExecutionPolicy Bypass -File scripts\\smoke.ps1 -Url http://localhost:${port} -Label node${v} -Out reports\\smoke-node${v}.txt"
+                        }
+                    }
+                    parallel branches
+                }
+            }
+        }
+
+        stage('Archive Artifacts') {
+            steps {
+                script { writeReport(currentBuild.currentResult, NODE_VERSIONS) }
+                archiveArtifacts artifacts: 'reports/**', fingerprint: true
+            }
+        }
+
+        stage('Cleanup') {
+            steps {
+                script { cleanup(PREFIX, NODE_VERSIONS) }
+            }
+        }
+    }
+
+    post {
+        always {
+            script {
+                writeReport(currentBuild.currentResult, NODE_VERSIONS)
+                cleanup(PREFIX, NODE_VERSIONS)
+            }
+            archiveArtifacts artifacts: 'reports/**', allowEmptyArchive: true, fingerprint: true
+        }
+        success { echo 'PR pipeline PASSED' }
+        failure { echo 'PR pipeline FAILED - see reports/ for logs' }
+    }
+}
