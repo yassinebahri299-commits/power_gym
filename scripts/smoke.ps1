@@ -43,7 +43,7 @@ function Test-ResponseTime {
 }
 
 $checks = @(
-    @{ Name = "Home page";     Path = "/";         Test = { Test-Marker "/"        '<div id="root">' } },
+        @{ Name = "Home page";     Path = "/";         Test = { Test-Marker "/"        '<div id="nope">' } },
     @{ Name = "SPA deep link"; Path = "/books/1";  Test = { Test-Marker "/books/1" '<div id="root">' } },
     @{ Name = "JS bundle";     Path = "/assets/*"; Test = { Test-JsBundle } },
     @{ Name = "Response time"; Path = "/";         Test = { Test-ResponseTime } }
