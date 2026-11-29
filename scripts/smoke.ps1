@@ -1,18 +1,52 @@
-<#
-  Smoke test: exit 0 = PASSED, exit 1 = FAILED.
-  Usage: powershell -File scripts\smoke.ps1 -Url http://localhost:3101 -Label node20 -Out reports\smoke-node20.txt
-#>
 param(
     [Parameter(Mandatory = $true)][string]$Url,
     [string]$Label = "default",
     [string]$Out = "smoke_result.txt",
     [int]$Retries = 15,
-    [int]$DelaySeconds = 2
+    [int]$DelaySeconds = 2,
+    [int]$MaxResponseMs = 2000
 )
 
+$Url = $Url.TrimEnd('/')
+
+function Test-Marker([string]$Path, [string]$Marker) {
+    $r = Invoke-WebRequest -Uri ($Url + $Path) -UseBasicParsing -TimeoutSec 5
+    if ($r.StatusCode -eq 200 -and $r.Content.Contains($Marker)) {
+        return @{ Ok = $true; Detail = "HTTP 200, marker found" }
+    }
+    return @{ Ok = $false; Detail = "HTTP $($r.StatusCode) but marker not found" }
+}
+
+function Test-JsBundle {
+    $page = Invoke-WebRequest -Uri ($Url + "/") -UseBasicParsing -TimeoutSec 5
+    $m = [regex]::Match($page.Content, '<script[^>]+src="(/assets/[^"]+\.js)"')
+    if (-not $m.Success) {
+        return @{ Ok = $false; Detail = "no /assets/*.js script tag found in home page" }
+    }
+    $jsPath = $m.Groups[1].Value
+    $r = Invoke-WebRequest -Uri ($Url + $jsPath) -UseBasicParsing -TimeoutSec 5
+    if ($r.StatusCode -eq 200 -and $r.RawContentLength -gt 0) {
+        return @{ Ok = $true; Detail = "$jsPath -> HTTP 200, $($r.RawContentLength) bytes" }
+    }
+    return @{ Ok = $false; Detail = "$jsPath -> HTTP $($r.StatusCode), $($r.RawContentLength) bytes" }
+}
+
+function Test-ResponseTime {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $r  = Invoke-WebRequest -Uri ($Url + "/") -UseBasicParsing -TimeoutSec 5
+    $sw.Stop()
+    $ms = $sw.ElapsedMilliseconds
+    if ($r.StatusCode -eq 200 -and $ms -lt $MaxResponseMs) {
+        return @{ Ok = $true; Detail = "$ms ms (limit $MaxResponseMs ms)" }
+    }
+    return @{ Ok = $false; Detail = "HTTP $($r.StatusCode) in $ms ms (limit $MaxResponseMs ms)" }
+}
+
 $checks = @(
-    @{ Name = "Home page";     Path = "/";        Marker = '<div id="root">' },
-    @{ Name = "SPA deep link"; Path = "/books/1"; Marker = '<div id="root">' }
+    @{ Name = "Home page";     Path = "/";         Test = { Test-Marker "/"        '<div id="root">' } },
+    @{ Name = "SPA deep link"; Path = "/books/1";  Test = { Test-Marker "/books/1" '<div id="root">' } },
+    @{ Name = "JS bundle";     Path = "/assets/*"; Test = { Test-JsBundle } },
+    @{ Name = "Response time"; Path = "/";         Test = { Test-ResponseTime } }
 )
 
 $lines  = @()
@@ -23,13 +57,13 @@ foreach ($c in $checks) {
     $detail = ""
     for ($i = 1; $i -le $Retries; $i++) {
         try {
-            $r = Invoke-WebRequest -Uri ($Url + $c.Path) -UseBasicParsing -TimeoutSec 5
-            if ($r.StatusCode -eq 200 -and $r.Content.Contains($c.Marker)) {
+            $res = & $c.Test
+            $detail = $res.Detail
+            if ($res.Ok) {
                 $ok = $true
-                $detail = "HTTP 200 (attempt $i)"
+                $detail = "$detail (attempt $i)"
                 break
             }
-            $detail = "HTTP $($r.StatusCode) but marker not found"
         } catch {
             $detail = $_.Exception.Message
         }
